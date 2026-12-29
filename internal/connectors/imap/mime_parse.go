@@ -148,14 +148,16 @@ type mimeAccumulator struct {
 	htmls  []string
 }
 
+const maxMIMEPartDepth = 32
+
 func extractMIMEParts(contentType, disposition, encoding string, body []byte, cut bool) extractedMIME {
 	acc := &mimeAccumulator{cut: cut, out: extractedMIME{payloads: map[string][]byte{}}}
-	acc.walkPart(contentType, disposition, encoding, body)
+	acc.walkPart(contentType, disposition, encoding, body, 0)
 	acc.out.body = wire.TruncateRunes(acc.buildBody(), core.SourceBodyMaxRunes)
 	return acc.out
 }
 
-func (a *mimeAccumulator) walkPart(ct, cd, cte string, raw []byte) {
+func (a *mimeAccumulator) walkPart(ct, cd, cte string, raw []byte, depth int) {
 	mediaType, params, err := mime.ParseMediaType(ct)
 	if (err != nil && !errors.Is(err, mime.ErrInvalidMediaParameter)) || mediaType == "" {
 		mediaType = "text/plain"
@@ -163,13 +165,15 @@ func (a *mimeAccumulator) walkPart(ct, cd, cte string, raw []byte) {
 	}
 	mediaType = strings.ToLower(mediaType)
 	if strings.HasPrefix(mediaType, "multipart/") && params["boundary"] != "" {
-		a.walkMultipart(mediaType, params["boundary"], raw)
+		if depth < maxMIMEPartDepth {
+			a.walkMultipart(mediaType, params["boundary"], raw, depth+1)
+		}
 		return
 	}
-	a.handleLeafPart(mediaType, params, cd, cte, raw)
+	a.handleLeafPart(mediaType, params, cd, cte, raw, depth)
 }
 
-func (a *mimeAccumulator) walkMultipart(mediaType, boundary string, raw []byte) {
+func (a *mimeAccumulator) walkMultipart(mediaType, boundary string, raw []byte, childDepth int) {
 	reader := multipart.NewReader(bytes.NewReader(raw), boundary)
 	for {
 		part, nextErr := reader.NextPart()
@@ -185,11 +189,11 @@ func (a *mimeAccumulator) walkMultipart(mediaType, boundary string, raw []byte) 
 		if partCT == "" && mediaType == "multipart/digest" {
 			partCT = "message/rfc822"
 		}
-		a.walkPart(partCT, part.Header.Get("Content-Disposition"), part.Header.Get("Content-Transfer-Encoding"), partBytes)
+		a.walkPart(partCT, part.Header.Get("Content-Disposition"), part.Header.Get("Content-Transfer-Encoding"), partBytes, childDepth)
 	}
 }
 
-func (a *mimeAccumulator) handleLeafPart(mediaType string, params map[string]string, cd, cte string, raw []byte) {
+func (a *mimeAccumulator) handleLeafPart(mediaType string, params map[string]string, cd, cte string, raw []byte, depth int) {
 	if a.cut {
 		raw = trimCutTransfer(raw, cte)
 	}
@@ -201,6 +205,10 @@ func (a *mimeAccumulator) handleLeafPart(mediaType string, params map[string]str
 		return
 	}
 	switch mediaType {
+	case "message/rfc822":
+		if depth < maxMIMEPartDepth {
+			a.walkEmbeddedMessage(decoded, depth+1)
+		}
 	case "text/plain":
 		a.plains = append(a.plains, wire.DecodeCharset(decoded, params["charset"]))
 	case "text/html":
@@ -208,6 +216,19 @@ func (a *mimeAccumulator) handleLeafPart(mediaType string, params map[string]str
 	case "text/calendar":
 		a.recordCalendar(wire.DecodeCharset(decoded, params["charset"]))
 	}
+}
+
+func (a *mimeAccumulator) walkEmbeddedMessage(raw []byte, depth int) {
+	msg, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		return
+	}
+	body, err := io.ReadAll(msg.Body)
+	if err != nil {
+		return
+	}
+	a.walkPart(msg.Header.Get("Content-Type"), msg.Header.Get("Content-Disposition"),
+		msg.Header.Get("Content-Transfer-Encoding"), body, depth)
 }
 
 func (a *mimeAccumulator) recordAttachment(mediaType, filename string, decoded []byte) {
